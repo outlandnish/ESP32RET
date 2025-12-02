@@ -85,6 +85,7 @@ void CANManager::setup()
 
     if (settings.systemType == 2) //Macchina 5-CAN Board
     {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
         uint8_t stdbymode;
         //need to set all MCP2517FD modules to use GPIO0 as XSTBY to control transceivers
         for (int i = 1; i < 5; i++)
@@ -97,6 +98,7 @@ void CANManager::setup()
             stdbymode &= 0xFE; // clear low bit so GPIO0 is output
             can->Write8(0xE04, stdbymode);
         }
+#endif
     }
 
     for (int j = 0; j < NUM_BUSES; j++)

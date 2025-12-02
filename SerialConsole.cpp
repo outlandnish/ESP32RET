@@ -69,7 +69,7 @@ void SerialConsole::printMenu()
     Serial.println("Config Commands (enter command=newvalue). Current values shown in parenthesis:");
     Serial.println();
 
-    Logger::console("SYSTYPE=%i - Set board type (0=Macchina A0, 1=EVTV ESP32 Board 2=Macchina A5)", settings.systemType);
+    Logger::console("SYSTYPE=%i - Set board type (0=Macchina A0, 1=EVTV ESP32, 2=Macchina A5, 3=ESP32-S3, 4=Canipulator)", settings.systemType);
     Logger::console("LOGLEVEL=%i - set log level (0=debug, 1=info, 2=warn, 3=error, 4=off)", settings.logLevel);
     Serial.println();
 
@@ -96,6 +96,7 @@ void SerialConsole::printMenu()
 
     Logger::console("BTMODE=%i - Set mode for Bluetooth (0 = Off, 1 = On)", settings.enableBT);
     Logger::console("BTNAME=%s - Set advertised Bluetooth name", settings.btName);
+    Logger::console("ELM327SERIAL=%i - Enable ELM327 on USB Serial (0 = Off, 1 = On)", settings.enableELM327Serial);
     Serial.println();
 
     Logger::console("LAWICEL=%i - Set whether to accept LAWICEL commands (0 = Off, 1 = On)", settings.enableLawicel);
@@ -339,6 +340,12 @@ void SerialConsole::handleConfigCmd()
         Logger::console("Setting Bluetooth Mode to %i", newValue);
         settings.enableBT = newValue;
         writeEEPROM = true;
+    } else if (cmdString == String("ELM327SERIAL")) {
+        if (newValue < 0) newValue = 0;
+        if (newValue > 1) newValue = 1;
+        Logger::console("Setting ELM327 Serial Mode to %i", newValue);
+        settings.enableELM327Serial = newValue;
+        writeEEPROM = true;
     } else if (cmdString == String("LAWICEL")) {
         if (newValue < 0) newValue = 0;
         if (newValue > 1) newValue = 1;
@@ -432,6 +439,7 @@ void SerialConsole::handleConfigCmd()
         nvPrefs.putBool("binarycomm", settings.useBinarySerialComm);
         nvPrefs.putBool("enable-bt", settings.enableBT);
         nvPrefs.putBool("enableLawicel", settings.enableLawicel);
+        nvPrefs.putBool("enableELM327Serial", settings.enableELM327Serial);
         nvPrefs.putUChar("loglevel", settings.logLevel);
         nvPrefs.putUChar("systype", settings.systemType);
         nvPrefs.putUChar("wifiMode", settings.wifiMode);

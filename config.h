@@ -33,7 +33,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include <WiFi.h>
 #include <esp32_can.h>
-#include <esp32_mcp2517fd.h>
+// #include <esp32_mcp2517fd.h>
 #include <Preferences.h>
 
 //size to use for buffering writes to USB. On the ESP32 we're actually talking TTL serial to a TTL<->USB chip
@@ -102,12 +102,13 @@ struct EEPROMSettings {
     boolean useBinarySerialComm; //use a binary protocol on the serial link or human readable format?
 
     uint8_t logLevel; //Level of logging to output on serial line
-    uint8_t systemType; //0 = A0RET, 1 = EVTV ESP32 Board, 2 = Macchine 5-CAN board
+    uint8_t systemType; //0 = A0RET, 1 = EVTV ESP32 Board, 2 = Macchine 5-CAN board, 3 = ESP32-S3, 4 = ESP32-C6
     
     boolean enableBT; //are we enabling bluetooth too?
     char btName[32];
 
     boolean enableLawicel;
+    boolean enableELM327Serial; //enable ELM327 emulation on USB serial
 
     //if we're using WiFi then output to serial is disabled (it's far too slow to keep up)  
     uint8_t wifiMode; //0 = don't use wifi, 1 = connect to an AP, 2 = Create an AP

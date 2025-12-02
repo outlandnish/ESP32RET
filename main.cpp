@@ -29,7 +29,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "config.h"
 #include <esp32_can.h>
 #include <SPI.h>
-#include <esp32_mcp2517fd.h>
+// #include <esp32_mcp2517fd.h>
 #include <Preferences.h>
 #include <FastLED.h>
 #include "ELM327_Emulator.h"
@@ -39,10 +39,21 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "can_manager.h"
 #include "lawicel.h"
 
-//on the S3 we want the default pins to be different
-#ifdef CONFIG_IDF_TARGET_ESP32S3
-MCP2517FD CAN1(10, 3);
-#endif
+
+const int LED_COUNT = 1;
+const int LED_PIN = 8;
+const int CHANNEL = 0;
+
+#define CAN0_SHUTDOWN 3
+#define CAN0_STANDBY 0
+
+#define CAN1_SHUTDOWN 2
+#define CAN1_STANDBY 1
+
+// //on the S3 we want the default pins to be different
+// #ifdef CONFIG_IDF_TARGET_ESP32S3
+// MCP2517FD CAN1(10, 3);
+// #endif
 
 byte i = 0;
 
@@ -91,11 +102,15 @@ void loadSettings()
     settings.logLevel = nvPrefs.getUChar("loglevel", 1); //info
     settings.wifiMode = nvPrefs.getUChar("wifiMode", 2); //Wifi defaults to creating an AP
     settings.enableBT = nvPrefs.getBool("enable-bt", false);
-    settings.enableLawicel = nvPrefs.getBool("enableLawicel", true);
+    settings.enableLawicel = nvPrefs.getBool("enableLawicel", false);
+    settings.enableELM327Serial = nvPrefs.getBool("enableELM327Serial", true);
 
     uint8_t defaultVal = (espChipRevision > 2) ? 0 : 1; //0 = A0, 1 = EVTV ESP32
 #ifdef CONFIG_IDF_TARGET_ESP32S3
     defaultVal = 3;
+#endif
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+    defaultVal = 4;
 #endif
     settings.systemType = nvPrefs.getUChar("systype", defaultVal);
 
@@ -163,14 +178,17 @@ void loadSettings()
         Logger::console("Running on Macchina 5-CAN");
         canBuses[0] = &CAN0; //SWCAN on this hardware - DLC pin 1
         canBuses[1] = &CAN1; //DLC pins 1 and 9. Overlaps with SWCAN
+#ifdef CONFIG_IDF_TARGET_ESP32S3
         canBuses[2] = new MCP2517FD(33, 39); //DLC pins 3/11
         canBuses[3] = new MCP2517FD(25, 34); //DLC pins 6/14
         canBuses[4] = new MCP2517FD(14, 13); //DLC pins 12/13
+#endif
 
         //reconfigure the two already defined CAN buses to use the actual pins for this board.
         CAN0.setCANPins(GPIO_NUM_4, GPIO_NUM_5); //rx, tx - This is the SWCAN interface
-        CAN1.setINTPin(36);
-        CAN1.setCSPin(32);
+#ifdef CONFIG_IDF_TARGET_ESP32S3
+        CAN1.setCANPins(GPIO_NUM_21, GPIO_NUM_22); //rx, tx
+#endif
         SysSettings.LED_CANTX = 0;
         SysSettings.LED_CANRX = 1;
         SysSettings.LED_LOGGING = 2;
@@ -236,6 +254,47 @@ void loadSettings()
         strcpy(deviceName, EVTV_NAME);
         strcpy(otaHost, "media3.evtv.me");
         strcpy(otaFilename, "/esp32s3ret.bin");
+    }
+
+    if (settings.systemType == 4)
+    {
+        Logger::console("Running on Canipulator (ESP32-C6)");
+        canBuses[0] = &CAN0;
+        canBuses[1] = &CAN1;
+
+        // Enable CAN transceivers by setting SHUTDOWN and STANDBY pins LOW
+        pinMode(CAN0_SHUTDOWN, OUTPUT);
+        pinMode(CAN0_STANDBY, OUTPUT);
+        pinMode(CAN1_SHUTDOWN, OUTPUT);
+        pinMode(CAN1_STANDBY, OUTPUT);
+        digitalWrite(CAN0_SHUTDOWN, LOW);
+        digitalWrite(CAN0_STANDBY, LOW);
+        digitalWrite(CAN1_SHUTDOWN, LOW);
+        digitalWrite(CAN1_STANDBY, LOW);
+        Logger::console("CAN transceivers enabled");
+
+        SysSettings.LED_CANTX = 255;
+        SysSettings.LED_CANRX = 255;
+        SysSettings.LED_LOGGING = 255;
+        SysSettings.LED_CONNECTION_STATUS = 0;
+        SysSettings.fancyLED = true;
+        SysSettings.logToggle = false;
+        SysSettings.txToggle = true;
+        SysSettings.rxToggle = true;
+        SysSettings.lawicelAutoPoll = false;
+        SysSettings.lawicelMode = false;
+        SysSettings.lawicellExtendedMode = false;
+        SysSettings.lawicelTimestamping = false;
+        SysSettings.numBuses = 2;
+        SysSettings.isWifiActive = false;
+        SysSettings.isWifiConnected = false;
+        strcpy(deviceName, "Canipulator");
+        strcpy(otaHost, "");
+        strcpy(otaFilename, "");
+        FastLED.addLeds<LED_TYPE, LED_PIN, COLOR_ORDER>(leds, LED_COUNT).setCorrection(TypicalLEDStrip);
+        FastLED.setBrightness(BRIGHTNESS);
+        leds[0] = CRGB::Red;
+        FastLED.show();
     }
 
     if (nvPrefs.getString("SSID", settings.SSID, 32) == 0)
@@ -377,10 +436,10 @@ void loop()
     size_t maxLength = (wifiLength>serialLength) ? wifiLength : serialLength;
 
     //If the max time has passed or the buffer is almost filled then send buffered data out
-    if ((micros() - lastFlushMicros > SER_BUFF_FLUSH_INTERVAL) || (maxLength > (WIFI_BUFF_SIZE - 40)) ) 
+    if ((micros() - lastFlushMicros > SER_BUFF_FLUSH_INTERVAL) || (maxLength > (WIFI_BUFF_SIZE - 40)) )
     {
         lastFlushMicros = micros();
-        if (serialLength > 0) 
+        if (serialLength > 0 && !settings.enableELM327Serial)
         {
             Serial.write(serialGVRET.getBufferedBytes(), serialLength);
             serialGVRET.clearBufferedBytes();
@@ -391,13 +450,23 @@ void loop()
         }
     }
 
-    serialCnt = 0;
-    while ( (Serial.available() > 0) && serialCnt < 128 ) 
+    if (settings.enableELM327Serial)
     {
-        serialCnt++;
-        in_byte = Serial.read();
-        serialGVRET.processIncomingByte(in_byte);
+        // ELM327 mode on USB serial
+        elmEmulator.loopSerial();
     }
+    else
+    {
+        // Normal GVRET mode on USB serial
+        serialCnt = 0;
+        while ( (Serial.available() > 0) && serialCnt < 128 )
+        {
+            serialCnt++;
+            in_byte = Serial.read();
+            serialGVRET.processIncomingByte(in_byte);
+        }
 
-    elmEmulator.loop();
+        // BLE/BT/WiFi ELM327 processing
+        elmEmulator.loop();
+    }
 }

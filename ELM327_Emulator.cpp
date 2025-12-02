@@ -36,33 +36,52 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "utility.h"
 #include "esp32_can.h"
 #include "can_manager.h"
-#ifndef CONFIG_IDF_TARGET_ESP32S3
-//#include "BluetoothSerial.h"
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+#include "BluetoothSerial.h"
 #endif
 
 /*
  * Constructor. Nothing at the moment
  */
-ELM327Emu::ELM327Emu() 
+ELM327Emu::ELM327Emu()
 {
     tickCounter = 0;
     ibWritePtr = 0;
     ecuAddress = 0x7E0;
     mClient = 0;
+    bUseSerial = false;
     bEcho = false;
     bHeader = false;
     bLineFeed = true;
     bMonitorMode = false;
     bDLC = false;
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    pServer = nullptr;
+    pService = nullptr;
+    pRxCharacteristic = nullptr;
+    pTxCharacteristic = nullptr;
+    bleClientConnected = false;
+#endif
 }
 
 /*
  * Initialization of hardware and parameters
  */
 void ELM327Emu::setup() {
-#ifndef CONFIG_IDF_TARGET_ESP32S3
-    //serialBT.begin(settings.btName);
+    bUseSerial = settings.enableELM327Serial;
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+    if (!bUseSerial) {
+        serialBT.begin(settings.btName);
+    }
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    if (!bUseSerial) {
+        setupBLE();
+    }
+#endif
+    if (bUseSerial) {
+        Logger::console("ELM327 emulator enabled on USB Serial");
+    }
 }
 
 void ELM327Emu::setWiFiClient(WiFiClient *client)
@@ -99,8 +118,7 @@ void ELM327Emu::loop() {
     int incoming;
     if (!mClient) //bluetooth
     {
-#ifndef CONFIG_IDF_TARGET_ESP32S3
-/*
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
         while (serialBT.available()) {
             incoming = serialBT.read();
             if (incoming != -1) { //and there is no reason it should be -1
@@ -114,7 +132,7 @@ void ELM327Emu::loop() {
                     processCmd();
 
                 } else { // add more characters
-                    if (incoming > 20 && bMonitorMode) 
+                    if (incoming > 20 && bMonitorMode)
                     {
                         Logger::debug("Exiting monitor mode");
                         bMonitorMode = false;
@@ -122,10 +140,9 @@ void ELM327Emu::loop() {
                     if (incoming != 10 && incoming != ' ') // don't add a LF character or spaces. Strip them right out
                         incomingBuffer[ibWritePtr++] = (char)tolower(incoming); //force lowercase to make processing easier
                 }
-            } 
+            }
             else return;
         }
-*/
 #endif
     }
     else //wifi and there is a client
@@ -154,7 +171,12 @@ void ELM327Emu::loop() {
 
 void ELM327Emu::sendTxBuffer()
 {
-    if (mClient)
+    if (bUseSerial)
+    {
+        // Send via USB Serial
+        Serial.write(txBuffer.getBufferedBytes(), txBuffer.numAvailableBytes());
+    }
+    else if (mClient)
     {
         size_t wifiLength = txBuffer.numAvailableBytes();
         uint8_t* buff = txBuffer.getBufferedBytes();
@@ -165,11 +187,47 @@ void ELM327Emu::sendTxBuffer()
     }
     else //bluetooth then
     {
-#ifndef CONFIG_IDF_TARGET_ESP32S3
-        //serialBT.write(txBuffer.getBufferedBytes(), txBuffer.numAvailableBytes());
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+        serialBT.write(txBuffer.getBufferedBytes(), txBuffer.numAvailableBytes());
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C6)
+        if (bleClientConnected && pRxCharacteristic) {
+            size_t length = txBuffer.numAvailableBytes();
+            uint8_t* buff = txBuffer.getBufferedBytes();
+            pRxCharacteristic->setValue(buff, length);
+            pRxCharacteristic->notify();
+        }
 #endif
     }
     txBuffer.clearBufferedBytes();
+}
+
+void ELM327Emu::loopSerial() {
+    int incoming;
+    while (Serial.available()) {
+        incoming = Serial.read();
+        if (incoming != -1) {
+            if (incoming == 13 || ibWritePtr > 126) { // on CR or full buffer, process the line
+                incomingBuffer[ibWritePtr] = 0; //null terminate the string
+                ibWritePtr = 0; //reset the write pointer
+
+                if (Logger::isDebug())
+                    Logger::debug(incomingBuffer);
+
+                processCmd();
+
+            } else { // add more characters
+                if (incoming > 20 && bMonitorMode)
+                {
+                    Logger::debug("Exiting monitor mode");
+                    bMonitorMode = false;
+                }
+                if (incoming != 10 && incoming != ' ') // don't add a LF character or spaces. Strip them right out
+                    incomingBuffer[ibWritePtr++] = (char)tolower(incoming); //force lowercase to make processing easier
+            }
+        }
+        else return;
+    }
 }
 
 /*
@@ -362,3 +420,86 @@ void ELM327Emu::processCANReply(CAN_FRAME &frame)
     }
     sendTxBuffer();
 }
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C6)
+// BLE UUIDs
+#define SERVICE_UUID        "0000fff0-0000-1000-8000-00805f9b34fb"
+#define RX_CHARACTERISTIC_UUID "0000fff1-0000-1000-8000-00805f9b34fb"
+#define TX_CHARACTERISTIC_UUID "0000fff2-0000-1000-8000-00805f9b34fb"
+
+void ELM327Emu::setupBLE() {
+    Logger::console("Initializing BLE...");
+
+    // Initialize BLE
+    BLEDevice::init(settings.btName);
+    BLEDevice::setPower(ESP_PWR_LVL_P9);
+
+    // Create BLE Server
+    pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new ELM327BLEServerCallbacks(this));
+
+    // Create BLE Service
+    pService = pServer->createService(SERVICE_UUID);
+
+    // Create RX Characteristic (for sending data to client)
+    pRxCharacteristic = pService->createCharacteristic(
+        RX_CHARACTERISTIC_UUID,
+        BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_INDICATE
+    );
+    pRxCharacteristic->addDescriptor(new BLE2902());
+
+    // Create TX Characteristic (for receiving data from client)
+    pTxCharacteristic = pService->createCharacteristic(
+        TX_CHARACTERISTIC_UUID,
+        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
+    );
+    pTxCharacteristic->setCallbacks(new ELM327BLECallbacks(this));
+
+    // Start the service
+    pService->start();
+
+    // Start advertising
+    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(SERVICE_UUID);
+    pAdvertising->setScanResponse(true);
+    pAdvertising->setMinPreferred(0x06);
+    pAdvertising->setMinPreferred(0x12);
+    BLEDevice::startAdvertising();
+
+    Logger::console("BLE OBD-II service started");
+}
+
+// BLE Callback implementations
+void ELM327BLECallbacks::onWrite(BLECharacteristic *pCharacteristic) {
+    String value = pCharacteristic->getValue().c_str();
+
+    if (value.length() > 0) {
+        // Process incoming data
+        for (size_t i = 0; i < value.length(); i++) {
+            char c = value[i];
+            if (c == 13 || elm->ibWritePtr > 126) { // CR or buffer full
+                elm->incomingBuffer[elm->ibWritePtr] = 0;
+                elm->ibWritePtr = 0;
+
+                if (Logger::isDebug())
+                    Logger::debug(elm->incomingBuffer);
+
+                elm->processCmd();
+            } else if (c != 10 && c != ' ') { // Skip LF and spaces
+                elm->incomingBuffer[elm->ibWritePtr++] = (char)tolower(c);
+            }
+        }
+    }
+}
+
+void ELM327BLEServerCallbacks::onConnect(BLEServer* pServer) {
+    elm->bleClientConnected = true;
+    Logger::console("BLE client connected");
+}
+
+void ELM327BLEServerCallbacks::onDisconnect(BLEServer* pServer) {
+    elm->bleClientConnected = false;
+    Logger::console("BLE client disconnected, restarting advertising");
+    BLEDevice::startAdvertising();
+}
+#endif
